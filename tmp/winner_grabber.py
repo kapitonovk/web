@@ -13,41 +13,44 @@ WIN_RE = re.compile(
     r"Победителем\s+аукциона\s+признается.{0,400}?"
     r"порядков\w+\s+номер\w*\s+заявки\s*[:№]?\s*(\d+)", re.I | re.S)
 
-
-def find_7z():
-    """7z рядом с exe / внутри PyInstaller-бандла / в PATH / в Program Files."""
+def find_tool():
+    """Возвращает (путь, тип): 'unrar' или '7z'."""
     here = [Path(getattr(sys, "_MEIPASS", "")), Path(sys.argv[0]).resolve().parent]
+    pfs = [os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")]
     for d in here:
-        for n in ("7z.exe", "7za.exe", "7zz"):
+        for n, t in (("UnRAR.exe", "unrar"), ("7z.exe", "7z"), ("7za.exe", "7z")):
             if (d / n).is_file():
-                return str(d / n)
-    for n in ("7z", "7zz", "7za"):
+                return str(d / n), t
+    for pf in filter(None, pfs):
+        for sub, n, t in (("WinRAR", "UnRAR.exe", "unrar"),
+                          ("WinRAR", "Rar.exe", "unrar"),
+                          ("7-Zip", "7z.exe", "7z")):
+            if (Path(pf) / sub / n).is_file():
+                return str(Path(pf) / sub / n), t
+    for n, t in (("UnRAR", "unrar"), ("unrar", "unrar"), ("7z", "7z"),
+                 ("7zz", "7z"), ("bsdtar", "bsdtar")):
         if shutil.which(n):
-            return shutil.which(n)
-    for pf in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
-        if pf and (Path(pf) / "7-Zip" / "7z.exe").is_file():
-            return str(Path(pf) / "7-Zip" / "7z.exe")
-    return None
+            return shutil.which(n), t
+    return None, None
 
 
 def unpack_rar(rar, dst, log):
-    exe = find_7z()
-    if exe:
+    exe, kind = find_tool()
+    if not exe:
+        raise RuntimeError("Не найден WinRAR / 7-Zip. Положите UnRAR.exe "
+                           "рядом с программой.")
+    Path(dst).mkdir(parents=True, exist_ok=True)
+    if kind == "unrar":
+        cmd = [exe, "x", "-y", "-o+", str(rar), f"{dst}{os.sep}"]
+    elif kind == "7z":
         cmd = [exe, "x", "-y", f"-o{dst}", str(rar)]
-    elif shutil.which("unrar"):
-        Path(dst).mkdir(parents=True, exist_ok=True)
-        cmd = ["unrar", "x", "-y", str(rar), f"{dst}{os.sep}"]
-    elif shutil.which("bsdtar"):
-        Path(dst).mkdir(parents=True, exist_ok=True)
-        cmd = ["bsdtar", "-xf", str(rar), "-C", str(dst)]
     else:
-        raise RuntimeError("Не найден 7-Zip / unrar / bsdtar. Положите 7z.exe "
-                           "рядом с программой или установите 7-Zip.")
+        cmd = [exe, "-xf", str(rar), "-C", str(dst)]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     r = subprocess.run(cmd, capture_output=True, creationflags=flags)
     if r.returncode not in (0, 1):
-        raise RuntimeError("Ошибка распаковки rar: код %s" % r.returncode)
-
+        raise RuntimeError(f"Ошибка распаковки rar (код {r.returncode}): "
+                           f"{r.stderr.decode('cp866', 'ignore')[:300]}")
 
 def text_of(p, log):
     try:
