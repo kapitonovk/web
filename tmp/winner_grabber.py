@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""
-python collect.py archive.rar PROTOCOLS_DIR OUT_DIR [--dry]
-Нужно: pip install pypdf python-docx ; и один из 7z / unrar / bsdtar в PATH
-"""
-import re, shutil, subprocess, sys, tempfile, zipfile
+# pip install pypdf python-docx pyinstaller
+import os, re, shutil, subprocess, sys, tempfile, threading, zipfile
 from pathlib import Path
+from queue import Empty, Queue
+from tkinter import Tk, StringVar, Text, END
+from tkinter.filedialog import askdirectory, askopenfilename
+from tkinter.messagebox import showerror
+from tkinter.ttk import Button, Entry, Frame, Label
 
 PID_RE = re.compile(r"\d+fz\d+", re.I)
 WIN_RE = re.compile(
@@ -12,34 +14,56 @@ WIN_RE = re.compile(
     r"порядков\w+\s+номер\w*\s+заявки\s*[:№]?\s*(\d+)", re.I | re.S)
 
 
-def unpack_rar(rar: Path, dst: Path):
-    for cmd in (["7z", "x", "-y", f"-o{dst}", str(rar)],
-                ["7zz", "x", "-y", f"-o{dst}", str(rar)],
-                ["unrar", "x", "-y", str(rar), f"{dst}/"],
-                ["bsdtar", "-xf", str(rar), "-C", str(dst)]):
-        if shutil.which(cmd[0]):
-            if subprocess.run(cmd, capture_output=True).returncode in (0, 1):
-                return
-    sys.exit("Не удалось распаковать rar: поставьте 7-Zip / unrar / bsdtar")
+def find_7z():
+    """7z рядом с exe / внутри PyInstaller-бандла / в PATH / в Program Files."""
+    here = [Path(getattr(sys, "_MEIPASS", "")), Path(sys.argv[0]).resolve().parent]
+    for d in here:
+        for n in ("7z.exe", "7za.exe", "7zz"):
+            if (d / n).is_file():
+                return str(d / n)
+    for n in ("7z", "7zz", "7za"):
+        if shutil.which(n):
+            return shutil.which(n)
+    for pf in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+        if pf and (Path(pf) / "7-Zip" / "7z.exe").is_file():
+            return str(Path(pf) / "7-Zip" / "7z.exe")
+    return None
 
 
-def text_of(p: Path) -> str:
+def unpack_rar(rar, dst, log):
+    exe = find_7z()
+    if exe:
+        cmd = [exe, "x", "-y", f"-o{dst}", str(rar)]
+    elif shutil.which("unrar"):
+        Path(dst).mkdir(parents=True, exist_ok=True)
+        cmd = ["unrar", "x", "-y", str(rar), f"{dst}{os.sep}"]
+    elif shutil.which("bsdtar"):
+        Path(dst).mkdir(parents=True, exist_ok=True)
+        cmd = ["bsdtar", "-xf", str(rar), "-C", str(dst)]
+    else:
+        raise RuntimeError("Не найден 7-Zip / unrar / bsdtar. Положите 7z.exe "
+                           "рядом с программой или установите 7-Zip.")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    r = subprocess.run(cmd, capture_output=True, creationflags=flags)
+    if r.returncode not in (0, 1):
+        raise RuntimeError("Ошибка распаковки rar: код %s" % r.returncode)
+
+
+def text_of(p, log):
     try:
         if p.suffix.lower() == ".docx":
             from docx import Document
-            d = Document(p)
-            s = "\n".join(x.text for x in d.paragraphs)
+            s = "\n".join(x.text for x in Document(p).paragraphs)
         else:
             from pypdf import PdfReader
             s = "\n".join(pg.extract_text() or "" for pg in PdfReader(p).pages)
     except Exception as e:
-        print(f"  ! не прочитан {p.name}: {e}")
+        log(f"  ! не прочитан {p.name}: {e}")
         return ""
     return re.sub(r"\s+", " ", s.replace("\xa0", " "))
 
 
-def zname(i: zipfile.ZipInfo) -> str:
-    # zip без флага UTF-8: python читает как cp437, а на деле часто cp866
+def zname(i):
     if i.flag_bits & 0x800:
         return i.filename
     try:
@@ -48,8 +72,7 @@ def zname(i: zipfile.ZipInfo) -> str:
         return i.filename
 
 
-def extract_bidder(zpath: Path, bid: str, dst_root: Path):
-    """Достаёт из zip папку Участник{bid}_*; возвращает путь или None."""
+def extract_bidder(zpath, bid, dst_root):
     prefix = re.compile(rf"^Участник\s*{bid}_", re.I)
     with zipfile.ZipFile(zpath) as z:
         items = []
@@ -76,30 +99,28 @@ def extract_bidder(zpath: Path, bid: str, dst_root: Path):
         return root
 
 
-def main():
-    if len(sys.argv) < 4:
-        sys.exit(__doc__)
-    rar, prot_dir, out = map(Path, sys.argv[1:4])
-    dry = "--dry" in sys.argv
+def run_job(rar, prot_dir, out, log):
+    rar, prot_dir, out = Path(rar), Path(prot_dir), Path(out)
     out.mkdir(parents=True, exist_ok=True)
-
     tmp = Path(tempfile.mkdtemp(prefix="auc_"))
+    done = 0
     try:
-        print("Распаковка rar…")
-        unpack_rar(rar, tmp / "src")
+        log("Распаковка rar…")
+        unpack_rar(rar, tmp / "src", log)
         zips = list((tmp / "src").rglob("*.zip"))
         rtfs = list((tmp / "src").rglob("*_applications.rtf"))
-        print(f"zip: {len(zips)}, rtf: {len(rtfs)}")
+        log(f"zip: {len(zips)}, rtf: {len(rtfs)}")
 
         protocols = sorted(p for p in prot_dir.iterdir()
                            if p.suffix.lower() in (".pdf", ".docx")
                            and not p.name.startswith(("~$", ".")))
+        log(f"Протоколов: {len(protocols)}")
         used, problems = set(), []
 
         for p in protocols:
             m = PID_RE.search(p.name)
             pid = m.group(0) if m else None
-            bidders = set(WIN_RE.findall(text_of(p)))
+            bidders = set(WIN_RE.findall(text_of(p, log)))
             if not pid or not bidders:
                 problems.append(f"{p.name}: id={pid}, победитель={bidders or None}")
                 continue
@@ -108,12 +129,10 @@ def main():
             if not p_zips or not p_rtfs:
                 problems.append(f"{p.name}: нет zip/rtf для {pid}")
                 continue
-
             for bid in bidders:
                 found = False
                 for z in p_zips:
-                    work = tmp / "work" / z.stem
-                    folder = extract_bidder(z, bid, work)
+                    folder = extract_bidder(z, bid, tmp / "work" / z.stem)
                     if not folder:
                         continue
                     found = True
@@ -126,23 +145,96 @@ def main():
                         break
                     name = folder.name + (f"_{pid}" if folder.name in used else "")
                     used.add(folder.name)
-                    print(f"{p.name}: {name} (+{rtf.name})")
-                    if not dry:
-                        dst = out / name
-                        shutil.copytree(folder, dst, dirs_exist_ok=True)
-                        shutil.copy2(rtf, dst / rtf.name)
+                    dst = out / name
+                    shutil.copytree(folder, dst, dirs_exist_ok=True)
+                    shutil.copy2(rtf, dst / rtf.name)
+                    log(f"OK  {p.name} -> {name}")
+                    done += 1
                     break
                 if not found:
-                    problems.append(f"{p.name}: папка участника {bid} не найдена в zip")
-            if not dry:
-                shutil.copy2(p, out / p.name)
+                    problems.append(f"{p.name}: папка участника {bid} не найдена")
+            shutil.copy2(p, out / p.name)
 
-        print(f"\nПроблем: {len(problems)}")
+        log(f"\nГотово: {done}. Проблем: {len(problems)}")
         for x in problems:
-            print(" -", x)
+            log(" - " + x)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def gui():
+    root = Tk()
+    root.title("Сбор документов победителей")
+    q = Queue()
+    v_rar, v_prot, v_out = StringVar(), StringVar(), StringVar()
+    pad = {"padx": 6, "pady": 3}
+    f = Frame(root, padding=10)
+    f.grid(sticky="nsew")
+
+    def row(r, label, var, cmd):
+        Label(f, text=label).grid(row=r, column=0, sticky="w", **pad)
+        Entry(f, textvariable=var, width=60).grid(row=r, column=1, **pad)
+        Button(f, text="Обзор…", command=cmd).grid(row=r, column=2, **pad)
+
+    def pick_rar():
+        p = askopenfilename(title="Архив", filetypes=[("RAR", "*.rar"), ("Все", "*.*")])
+        if p: v_rar.set(p)
+
+    def pick_prot():
+        p = askdirectory(title="Папка с протоколами")
+        if p: v_prot.set(p)
+
+    def pick_out():
+        p = askdirectory(title="Папка назначения")
+        if p: v_out.set(p)
+
+    row(0, "Архив (rar)", v_rar, pick_rar)
+    row(1, "Папка с протоколами", v_prot, pick_prot)
+    row(2, "Папка назначения", v_out, pick_out)
+
+    box = Text(f, height=18, width=90, state="disabled")
+    box.grid(row=4, column=0, columnspan=3, **pad)
+    btn = Button(f, text="Запустить")
+    btn.grid(row=3, column=0, sticky="w", **pad)
+
+    def log(msg):
+        q.put(msg)
+
+    def poll():
+        try:
+            while True:
+                msg = q.get_nowait()
+                if msg is None:
+                    btn.state(["!disabled"])
+                    continue
+                box.config(state="normal")
+                box.insert(END, msg + "\n")
+                box.see(END)
+                box.config(state="disabled")
+        except Empty:
+            pass
+        root.after(100, poll)
+
+    def worker(a, b, c):
+        try:
+            run_job(a, b, c, log)
+        except Exception as e:
+            log(f"ОШИБКА: {e}")
+        finally:
+            q.put(None)
+
+    def go():
+        a, b, c = v_rar.get().strip(), v_prot.get().strip(), v_out.get().strip()
+        if not (a and b and c):
+            showerror("Ошибка", "Укажите архив и обе папки.")
+            return
+        btn.state(["disabled"])
+        threading.Thread(target=worker, args=(a, b, c), daemon=True).start()
+
+    btn.config(command=go)
+    poll()
+    root.mainloop()
+
+
 if __name__ == "__main__":
-    main()
+    gui()
